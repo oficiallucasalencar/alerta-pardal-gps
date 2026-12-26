@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "542339719358",
+    "project_id": "alerta-pardal-gps",
+    "storage_bucket": "alerta-pardal-gps.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:542339719358:android:b8c103238b3429499e7eef",
+        "android_client_info": {
+          "package_name": "com.alerta.pardal"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBmmWgzvxKnTz27WGwNvLhkHJaQI-gtZfU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
