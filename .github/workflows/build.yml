@@ -39,7 +39,7 @@ jobs:
       - name: Compilar APK debug
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug
+          ./gradlew clean assembleDebug --rerun-tasks --stacktrace
 
       - name: Enviar APK
         uses: actions/upload-artifact@v5
