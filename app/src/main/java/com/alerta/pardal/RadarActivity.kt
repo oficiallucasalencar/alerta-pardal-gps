@@ -1,22 +1,18 @@
 package com.alerta.pardal
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.location.Location
+import android.os.Build
 import android.os.Bundle
-import android.os.Looper
 import android.widget.Button
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import com.google.android.gms.location.FusedLocationProviderClient
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
 import com.google.firebase.auth.FirebaseAuth
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
@@ -33,39 +29,48 @@ data class RadarPonto(
 
 class RadarActivity : AppCompatActivity() {
 
-    private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var mapView: MapView
     private lateinit var tvVelocidade: TextView
     private lateinit var tvAlertaRadar: TextView
 
     private var marcadorCarro: Marker? = null
     private var centralizouInicial = false
+    private var receiverRegistrado = false
 
-    // Exemplos iniciais (substitua depois pelas coordenadas reais)
     private val radares = listOf(
         RadarPonto("Pardal Exemplo 1", -15.6180, -47.6550, 60),
         RadarPonto("Pardal Exemplo 2", -15.7942, -47.8822, 80)
     )
 
-    private val pedirPermissaoGps = registerForActivityResult(
+    private val pedirPermissoes = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissoes ->
-        val ok = permissoes[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+        val gpsOk = permissoes[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             permissoes[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (ok) {
-            iniciarLeituraGps()
+        if (gpsOk) {
+            iniciarServicoRadar()
         } else {
-            tvAlertaRadar.text = "Permissão de GPS negada. Ative nas definições."
+            tvAlertaRadar.text = "Permissão de GPS negada. Ative nas configurações."
         }
     }
 
-    private val locationCallback = object : LocationCallback() {
-        override fun onLocationResult(resultado: LocationResult) {
-            val loc = resultado.lastLocation ?: return
-            val velocidadeKmh = (loc.speed * 3.6f).toInt().coerceAtLeast(0)
-            tvVelocidade.text = "$velocidadeKmh km/h"
-            atualizarMapa(loc)
-            verificarRadarProximo(loc, velocidadeKmh)
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != RadarService.ACTION_STATUS) return
+
+            val velocidade = intent.getIntExtra(RadarService.EXTRA_VELOCIDADE, 0)
+            val lat = intent.getDoubleExtra(RadarService.EXTRA_LAT, 0.0)
+            val lon = intent.getDoubleExtra(RadarService.EXTRA_LON, 0.0)
+            val bearing = intent.getFloatExtra(RadarService.EXTRA_BEARING, 0f)
+            val temBearing = intent.getBooleanExtra(RadarService.EXTRA_TEM_BEARING, false)
+            val texto = intent.getStringExtra(RadarService.EXTRA_TEXTO) ?: "GPS ativo"
+
+            tvVelocidade.text = "$velocidade km/h"
+            tvAlertaRadar.text = texto
+
+            if (lat != 0.0 || lon != 0.0) {
+                atualizarMapa(lat, lon, bearing, temBearing)
+            }
         }
     }
 
@@ -82,18 +87,44 @@ class RadarActivity : AppCompatActivity() {
 
         adicionarMarcadoresRadares()
 
-        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         tvVelocidade = findViewById(R.id.tvVelocidade)
         tvAlertaRadar = findViewById(R.id.tvAlertaRadar)
 
         val btnSair = findViewById<Button>(R.id.btnSair)
         btnSair.setOnClickListener {
+            stopService(Intent(this, RadarService::class.java))
             FirebaseAuth.getInstance().signOut()
             startActivity(Intent(this, MainActivity::class.java))
             finish()
         }
 
-        verificarPermissoesEIniciar()
+        solicitarPermissoesEIniciar()
+    }
+
+    private fun solicitarPermissoesEIniciar() {
+        val permissoes = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissoes.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        val gpsOk = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (gpsOk) {
+            iniciarServicoRadar()
+        } else {
+            pedirPermissoes.launch(permissoes.toTypedArray())
+        }
+    }
+
+    private fun iniciarServicoRadar() {
+        tvAlertaRadar.text = "Serviço de radar ativo em segundo plano..."
+        val intent = Intent(this, RadarService::class.java)
+        ContextCompat.startForegroundService(this, intent)
     }
 
     private fun adicionarMarcadoresRadares() {
@@ -107,8 +138,8 @@ class RadarActivity : AppCompatActivity() {
         }
     }
 
-    private fun atualizarMapa(loc: Location) {
-        val pontoAtual = GeoPoint(loc.latitude, loc.longitude)
+    private fun atualizarMapa(lat: Double, lon: Double, bearing: Float, temBearing: Boolean) {
+        val pontoAtual = GeoPoint(lat, lon)
 
         if (marcadorCarro == null) {
             marcadorCarro = Marker(mapView).apply {
@@ -119,8 +150,8 @@ class RadarActivity : AppCompatActivity() {
         }
 
         marcadorCarro?.position = pontoAtual
-        if (loc.hasBearing()) {
-            marcadorCarro?.rotation = -loc.bearing
+        if (temBearing) {
+            marcadorCarro?.rotation = -bearing
         }
 
         if (!centralizouInicial) {
@@ -133,79 +164,27 @@ class RadarActivity : AppCompatActivity() {
         mapView.invalidate()
     }
 
-    private fun verificarPermissoesEIniciar() {
-        val fineOk = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (fineOk) {
-            iniciarLeituraGps()
-        } else {
-            pedirPermissaoGps.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
-            )
-        }
-    }
-
-    private fun iniciarLeituraGps() {
-        if (ContextCompat.checkSelfPermission(
-                this, Manifest.permission.ACCESS_FINE_LOCATION
-            ) != PackageManager.PERMISSION_GRANTED
-        ) return
-
-        tvAlertaRadar.text = "GPS ativo. A monitorizar radares..."
-
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1500L)
-            .setMinUpdateIntervalMillis(1000L)
-            .build()
-
-        fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
-    }
-
-    private fun verificarRadarProximo(locAtual: Location, velocidadeKmh: Int) {
-        var radarMaisProximo: RadarPonto? = null
-        var menorDistancia = Float.MAX_VALUE
-
-        for (radar in radares) {
-            val destino = Location("").apply {
-                latitude = radar.lat
-                longitude = radar.lon
-            }
-            val distancia = locAtual.distanceTo(destino)
-            if (distancia < menorDistancia) {
-                menorDistancia = distancia
-                radarMaisProximo = radar
-            }
-        }
-
-        if (radarMaisProximo != null && menorDistancia <= 500f) {
-            val metros = menorDistancia.toInt()
-            val avisoLimite = if (velocidadeKmh > radarMaisProximo.limiteKmh) {
-                " — ACIMA DO LIMITE!"
-            } else {
-                ""
-            }
-            tvAlertaRadar.text = "${radarMaisProximo.nome} a ${metros}m (limite ${radarMaisProximo.limiteKmh} km/h)$avisoLimite"
-        } else {
-            tvAlertaRadar.text = "Sem radar num raio de 500m."
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         mapView.onResume()
+        if (!receiverRegistrado) {
+            val filter = IntentFilter(RadarService.ACTION_STATUS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(statusReceiver, filter)
+            }
+            receiverRegistrado = true
+        }
     }
 
     override fun onPause() {
         super.onPause()
         mapView.onPause()
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        fusedLocationClient.removeLocationUpdates(locationCallback)
+        if (receiverRegistrado) {
+            unregisterReceiver(statusReceiver)
+            receiverRegistrado = false
+        }
     }
 }
