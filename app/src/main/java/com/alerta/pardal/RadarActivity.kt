@@ -18,6 +18,11 @@ import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.firebase.auth.FirebaseAuth
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
 
 data class RadarPonto(
     val nome: String,
@@ -29,10 +34,14 @@ data class RadarPonto(
 class RadarActivity : AppCompatActivity() {
 
     private lateinit var fusedLocationClient: FusedLocationProviderClient
+    private lateinit var mapView: MapView
     private lateinit var tvVelocidade: TextView
     private lateinit var tvAlertaRadar: TextView
 
-    // Lista inicial de exemplo (substitui depois pelas coordenadas reais)
+    private var marcadorCarro: Marker? = null
+    private var centralizouInicial = false
+
+    // Exemplos iniciais (substitua depois pelas coordenadas reais)
     private val radares = listOf(
         RadarPonto("Pardal Exemplo 1", -15.6180, -47.6550, 60),
         RadarPonto("Pardal Exemplo 2", -15.7942, -47.8822, 80)
@@ -55,13 +64,23 @@ class RadarActivity : AppCompatActivity() {
             val loc = resultado.lastLocation ?: return
             val velocidadeKmh = (loc.speed * 3.6f).toInt().coerceAtLeast(0)
             tvVelocidade.text = "$velocidadeKmh km/h"
+            atualizarMapa(loc)
             verificarRadarProximo(loc, velocidadeKmh)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        Configuration.getInstance().userAgentValue = packageName
         setContentView(R.layout.activity_radar)
+
+        mapView = findViewById(R.id.mapView)
+        mapView.setTileSource(TileSourceFactory.MAPNIK)
+        mapView.setMultiTouchControls(true)
+        mapView.controller.setZoom(16.5)
+
+        adicionarMarcadoresRadares()
 
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         tvVelocidade = findViewById(R.id.tvVelocidade)
@@ -75,6 +94,43 @@ class RadarActivity : AppCompatActivity() {
         }
 
         verificarPermissoesEIniciar()
+    }
+
+    private fun adicionarMarcadoresRadares() {
+        for (radar in radares) {
+            val marcador = Marker(mapView).apply {
+                position = GeoPoint(radar.lat, radar.lon)
+                title = "${radar.nome} (${radar.limiteKmh} km/h)"
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+            }
+            mapView.overlays.add(marcador)
+        }
+    }
+
+    private fun atualizarMapa(loc: Location) {
+        val pontoAtual = GeoPoint(loc.latitude, loc.longitude)
+
+        if (marcadorCarro == null) {
+            marcadorCarro = Marker(mapView).apply {
+                title = "Você"
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            }
+            mapView.overlays.add(marcadorCarro)
+        }
+
+        marcadorCarro?.position = pontoAtual
+        if (loc.hasBearing()) {
+            marcadorCarro?.rotation = -loc.bearing
+        }
+
+        if (!centralizouInicial) {
+            mapView.controller.setCenter(pontoAtual)
+            centralizouInicial = true
+        } else {
+            mapView.controller.animateTo(pontoAtual)
+        }
+
+        mapView.invalidate()
     }
 
     private fun verificarPermissoesEIniciar() {
@@ -136,6 +192,16 @@ class RadarActivity : AppCompatActivity() {
         } else {
             tvAlertaRadar.text = "Sem radar num raio de 500m."
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        mapView.onResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        mapView.onPause()
     }
 
     override fun onDestroy() {
