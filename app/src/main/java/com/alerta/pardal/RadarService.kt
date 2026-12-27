@@ -12,9 +12,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.media.AudioAttributes
+import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.VibrationEffect
@@ -48,8 +48,10 @@ class RadarService : Service() {
     }
 
     private lateinit var fusedLocationClient: FusedLocationProviderClient
-    private var ultimoAlertaMs = 0L
-    private val cooldownMs = 8000L
+    private var ringtoneAlerta: Ringtone? = null
+    private var alertaAtivo = false
+    private var ultimaVibracaoMs = 0L
+    private val intervaloVibracaoMs = 2500L
 
     // Exemplos iniciais (depois podemos puxar do Firestore)
     private val radares = listOf(
@@ -124,16 +126,18 @@ class RadarService : Service() {
         val textoStatus = if (dentroDoRaio && radarMaisProximo != null) {
             val metros = menorDistancia.toInt()
             if (acimaDoLimite) {
-                "${radarMaisProximo.nome} a ${metros}m (limite ${radarMaisProximo.limiteKmh} km/h) — ACIMA DO LIMITE!"
+                "${radarMaisProximo.nome} a ${metros}m (limite ${radarMaisProximo.limiteKmh} km/h) — REDUZA!"
             } else {
-                "${radarMaisProximo.nome} a ${metros}m (limite ${radarMaisProximo.limiteKmh} km/h)"
+                "${radarMaisProximo.nome} a ${metros}m (limite ${radarMaisProximo.limiteKmh} km/h) — Velocidade OK"
             }
         } else {
             "Sem radar num raio de 500m."
         }
 
         if (acimaDoLimite) {
-            dispararAlertaSonoroEVibracao(textoStatus)
+            iniciarOuManterAlerta(textoStatus)
+        } else {
+            pararAlertaSonoro()
         }
 
         val broadcast = Intent(ACTION_STATUS).apply {
@@ -148,66 +152,87 @@ class RadarService : Service() {
         sendBroadcast(broadcast)
     }
 
-    private fun dispararAlertaSonoroEVibracao(mensagem: String) {
-        val agora = System.currentTimeMillis()
-        if (agora - ultimoAlertaMs < cooldownMs) return
-        ultimoAlertaMs = agora
-
-        // 1. Som alto pelo canal de ALARME do Android
+    private fun iniciarOuManterAlerta(mensagem: String) {
         try {
-            val uriAlarme = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val ringtone = RingtoneManager.getRingtone(applicationContext, uriAlarme)
-            if (ringtone != null) {
-                ringtone.audioAttributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                ringtone.play()
-                Handler(Looper.getMainLooper()).postDelayed({
-                    if (ringtone.isPlaying) ringtone.stop()
-                }, 2500L)
-            }
-        } catch (_: Exception) {
-        }
-
-        // 2. Vibração curta de atenção
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator.vibrate(
-                    VibrationEffect.createOneShot(700L, VibrationEffect.DEFAULT_AMPLITUDE)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    v.vibrate(VibrationEffect.createOneShot(700L, VibrationEffect.DEFAULT_AMPLITUDE))
-                } else {
-                    @Suppress("DEPRECATION")
-                    v.vibrate(700L)
+            if (ringtoneAlerta == null) {
+                val uriAlarme = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                ringtoneAlerta = RingtoneManager.getRingtone(applicationContext, uriAlarme)?.apply {
+                    audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        isLooping = true
+                    }
                 }
             }
+            if (ringtoneAlerta?.isPlaying == false) {
+                ringtoneAlerta?.play()
+            }
         } catch (_: Exception) {
         }
 
-        // 3. Notificação urgente para aparecer mesmo com a tela bloqueada
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val intentApp = Intent(this, RadarActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            this, 1, intentApp,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notifAlerta = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("ATENÇÃO: REDUZA A VELOCIDADE!")
-            .setContentText(mensagem)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-            .build()
-        manager.notify(ALERT_NOTIF_ID, notifAlerta)
+        // Vibração periódica enquanto continuar acima do limite
+        val agora = System.currentTimeMillis()
+        if (agora - ultimaVibracaoMs >= intervaloVibracaoMs) {
+            ultimaVibracaoMs = agora
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                    vm.defaultVibrator.vibrate(
+                        VibrationEffect.createOneShot(500L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        v.vibrate(VibrationEffect.createOneShot(500L, VibrationEffect.DEFAULT_AMPLITUDE))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        v.vibrate(500L)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Mostra/atualiza notificação de alerta apenas uma vez por episódio
+        if (!alertaAtivo) {
+            alertaAtivo = true
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val intentApp = Intent(this, RadarActivity::class.java)
+            val pendingIntent = PendingIntent.getActivity(
+                this, 1, intentApp,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notifAlerta = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("ATENÇÃO: REDUZA A VELOCIDADE!")
+                .setContentText(mensagem)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setContentIntent(pendingIntent)
+                .setOngoing(true)
+                .build()
+            manager.notify(ALERT_NOTIF_ID, notifAlerta)
+        }
+    }
+
+    private fun pararAlertaSonoro() {
+        try {
+            if (ringtoneAlerta?.isPlaying == true) {
+                ringtoneAlerta?.stop()
+            }
+        } catch (_: Exception) {
+        }
+        ringtoneAlerta = null
+
+        if (alertaAtivo) {
+            alertaAtivo = false
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(ALERT_NOTIF_ID)
+        }
     }
 
     private fun montarNotificacaoFixa(texto: String): Notification {
@@ -236,24 +261,20 @@ class RadarService : Service() {
         )
         manager.createNotificationChannel(canalFixo)
 
+        // Som controlado pelo código (Ringtone em loop) para parar na hora ao reduzir
         val canalAlerta = NotificationChannel(
             ALERT_CHANNEL_ID,
-            "Alertas Sonoros de Pardal",
+            "Alertas Visuais de Pardal",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            setSound(
-                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
-            enableVibration(true)
+            setSound(null, null)
+            enableVibration(false)
         }
         manager.createNotificationChannel(canalAlerta)
     }
 
     override fun onDestroy() {
+        pararAlertaSonoro()
         super.onDestroy()
         fusedLocationClient.removeLocationUpdates(locationCallback)
     }
